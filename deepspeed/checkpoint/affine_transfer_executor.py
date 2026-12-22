@@ -536,20 +536,23 @@ def _buffers_alias(requests: Sequence[TransferRequest]) -> bool:
     Usually none does, and then no region can alias. Otherwise ``_validate_aliases`` decides from the
     regions this process actually reads and writes. Ranges in different address spaces -- a host
     buffer and a device buffer -- are never compared."""
-    sources = [
-        _data_range(buffer) for request in requests for buffer in request.source_buffers.values() if buffer.numel()
-    ]
-    targets = [
-        _data_range(buffer) for request in requests for buffer in request.target_buffers.values() if buffer.numel()
-    ]
-    for device, low, high in targets:
-        if any(target_device == device and low < source_high and source_low < high
-               for target_device, source_low, source_high in sources):
-            return True
-    for index, (device, low, high) in enumerate(targets):
-        if any(target_device == device and low < other_high and other_low < high
-               for target_device, other_low, other_high in targets[:index]):
-            return True
+    ranges = {}
+    for request in requests:
+        for is_target, buffers in ((False, request.source_buffers), (True, request.target_buffers)):
+            for buffer in buffers.values():
+                if buffer.numel():
+                    device, low, high = _data_range(buffer)
+                    ranges.setdefault(device, []).append((low, high, is_target))
+    for device_ranges in ranges.values():
+        source_end = target_end = 0
+        # Sorted by start, a range overlaps an earlier one exactly when it starts before that one ends.
+        for low, high, is_target in sorted(device_ranges):
+            if low < target_end or (is_target and low < source_end):
+                return True
+            if is_target:
+                target_end = high
+            else:
+                source_end = max(source_end, high)
     return False
 
 
