@@ -622,6 +622,10 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
             comm_dtypes = get_all_comm_dtypes([p for params in self.bit16_groups for p in params])
             if self.torch_autocast_dtype == torch.float16:
                 self.torch_autocast_gradscaler = torch.amp.GradScaler(device=get_accelerator().device_name())
+                # The scale starts high and is lowered on overflow, so inf/NaN gradients are expected. step() finds
+                # them in the gradient norm, but not without a norm or, by default, in bf16 gradients.
+                if not self.compute_grad_norm or self.dtype == torch.bfloat16:
+                    self.check_grad_overflow = True
         else:
             comm_dtypes = {self.communication_data_type}
 
@@ -3185,11 +3189,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         #    self.optimizer.step(fp16_param_groups=[self.get_bit16_param_group(group_no)])
         #else:
         #    self.optimizer.step()
-        if self.torch_autocast_gradscaler:
-            self.torch_autocast_gradscaler.step(self.optimizer)
-            self.torch_autocast_gradscaler.update()
         # TODO: Remove zenflow-specific call from vanilla ZeroOptimizer
-        elif self.zenflow:
+        if self.zenflow:
             self.zenflow_cpu_optimizer_step(group_no)
         else:
             self.optimizer.step()
@@ -3380,6 +3381,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
         for i in range(len(self.bit16_groups)):
             self._update_model_bit16_weights(i)
 
+        self._update_torch_autocast_scale(has_overflow=False)
+
         self.timers.log(OPTIMIZER_TIMERS)
         see_memory_usage('After zero_optimizer step')
 
@@ -3512,6 +3515,9 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
 
     def _update_scale(self, has_overflow=False):
         self.loss_scaler.update_scale(has_overflow)
+        # Without overflow, step() still has to unscale the gradients with the current scale.
+        if has_overflow:
+            self._update_torch_autocast_scale(has_overflow=True)
 
     # Promote state so it can be retrieved or set via "fp16_optimizer_instance.state"
     def _get_state(self):
@@ -3536,6 +3542,8 @@ class DeepSpeedZeroOptimizer(ZeROOptimizer):
     def _get_loss_scale(self):
         if self.custom_loss_scaler:
             return self.external_loss_scale
+        elif self.torch_autocast_gradscaler is not None:
+            return self.torch_autocast_gradscaler.get_scale()
         else:
             return self.loss_scaler.cur_scale
 

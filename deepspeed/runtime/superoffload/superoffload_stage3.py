@@ -151,18 +151,11 @@ class SuperOffloadOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
         param_group_id = self.sub_group_to_group_id[sub_group_id]
         fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
 
-        def step_with_gradscaler(optimizer):
-            if self.torch_autocast_gradscaler:
-                self.torch_autocast_gradscaler.step(optimizer)
-                self.torch_autocast_gradscaler.update()
-            else:
-                optimizer.step()
-
         cur_device = self.subgroup_to_device[sub_group_id]
         if cur_device != 'cpu':
             self._sync_backup_optimizer_group(param_group_id)
             self.backup_optimizer.param_groups[param_group_id]['params'] = [fp32_param]
-            step_with_gradscaler(self.backup_optimizer)
+            self.backup_optimizer.step()
             self.backup_optimizer.param_groups[param_group_id]['params'] = []
 
     @instrument_w_nvtx
@@ -316,6 +309,7 @@ class SuperOffloadOptimizer_Stage3(DeepSpeedZeroOptimizer_Stage3):
 
         self.timers(OPTIMIZER_STEP_TIMER).stop()
         self._post_step(timer_names)
+        self._update_torch_autocast_scale(has_overflow=False)
 
     def _post_step(self, timer_names):
         super()._post_step(timer_names)

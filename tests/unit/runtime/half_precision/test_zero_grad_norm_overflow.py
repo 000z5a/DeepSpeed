@@ -72,6 +72,7 @@ def test_zenflow_overlap_invalid_norm(dtype, check_grad_overflow, reject_invalid
         check_overflow=Mock(),
         scaled_global_norm=Mock(return_value=norm),
         _update_scale=Mock(),
+        _update_torch_autocast_scale=Mock(),
         zero_grad=Mock(),
         reset_cpu_buffers=Mock(),
         timers=Mock(),
@@ -90,6 +91,7 @@ def test_zenflow_overlap_invalid_norm(dtype, check_grad_overflow, reject_invalid
         optimizer.zero_grad.assert_called_once_with(set_to_none=True)
         optimizer.reset_cpu_buffers.assert_called_once()
         optimizer.zenflow_cpu_optimizer_step.assert_not_called()
+        optimizer._update_torch_autocast_scale.assert_not_called()
         optimizer.wait_last_update_and_copy.assert_not_called()
         assert optimizer._global_grad_norm == float("inf")
     else:
@@ -97,3 +99,4 @@ def test_zenflow_overlap_invalid_norm(dtype, check_grad_overflow, reject_invalid
         optimizer.reset_cpu_buffers.assert_not_called()
         optimizer.zenflow_cpu_optimizer_step.assert_called_once_with(0, norm)
         optimizer.wait_last_update_and_copy.assert_called_once()
+        optimizer._update_torch_autocast_scale.assert_called_once_with(has_overflow=False)

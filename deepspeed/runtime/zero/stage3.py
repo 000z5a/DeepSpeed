@@ -1364,33 +1364,29 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         param_group_id = self.sub_group_to_group_id[sub_group_id]
         fp32_param = self.fp32_partitioned_groups_flat[sub_group_id]
 
-        def step_with_gradscaler(optimizer):
-            if self.torch_autocast_gradscaler:
-                self.torch_autocast_gradscaler.step(optimizer)
-                self.torch_autocast_gradscaler.update()
+        def step(optimizer):
+            if not self.zenflow:
+                optimizer.step()
             else:
-                if not self.zenflow:
-                    optimizer.step()
-                else:
-                    self.zenflow_cpu_optimizer_step()
+                self.zenflow_cpu_optimizer_step()
 
         if self.offload_optimizer:
             cur_device = self.subgroup_to_device[sub_group_id]
             if cur_device == 'cpu' or (self.use_muon and self.sub_groups_using_muon[sub_group_id]):
                 self.optimizer.param_groups[param_group_id]['params'] = [fp32_param]
                 if grad_scale is None:
-                    step_with_gradscaler(self.optimizer)
+                    step(self.optimizer)
                 else:
                     self.optimizer.step(grad_scale=grad_scale)
                 self.optimizer.param_groups[param_group_id]['params'] = []
             else:
                 self._sync_backup_optimizer_group(param_group_id)
                 self.backup_optimizer.param_groups[param_group_id]['params'] = [fp32_param]
-                step_with_gradscaler(self.backup_optimizer)
+                step(self.backup_optimizer)
                 self.backup_optimizer.param_groups[param_group_id]['params'] = []
         else:
             self.optimizer.param_groups[param_group_id]['params'] = [fp32_param]
-            step_with_gradscaler(self.optimizer)
+            step(self.optimizer)
             self.optimizer.param_groups[param_group_id]['params'] = []
 
     def _swappable_optimizer_subgroup(self, sub_group_id):
@@ -3375,6 +3371,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.timers(OPTIMIZER_STEP_TIMER).stop()
 
         self._post_step(timer_names)
+        self._update_torch_autocast_scale(has_overflow=False)
 
         # warn user about caching allocator flushes
         memory_stats = get_accelerator().memory_stats()
@@ -3806,6 +3803,9 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
 
     def _update_scale(self, has_overflow=False):
         self.loss_scaler.update_scale(has_overflow)
+        # Without overflow, step() still has to unscale the gradients with the current scale.
+        if has_overflow:
+            self._update_torch_autocast_scale(has_overflow=True)
 
     # Promote state so it can be retrieved or set via "fp16_optimizer_instance.state"
     def _get_state(self):
@@ -3831,6 +3831,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _get_loss_scale(self):
         if self.custom_loss_scaler:
             return self.external_loss_scale
+        elif self.torch_autocast_gradscaler is not None:
+            return self.torch_autocast_gradscaler.get_scale()
         else:
             return self.loss_scaler.cur_scale
 

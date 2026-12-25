@@ -825,4 +825,5 @@ class ZenFlowZeroOptimizerParallel(ZenFlowZeroOptimizer):
         if self.micro_step >= self.full_warm_up_rounds:
             self.zenflow_cpu_optimizer_step(self.get_overlap_step_state(), scaled_global_grad_norm)
 
+        self._update_torch_autocast_scale(has_overflow=False)
         return

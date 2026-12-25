@@ -279,6 +279,9 @@ class BackwardHookStateManager:
 class ZeROOptimizer(DeepSpeedOptimizer):
     """Base class for ZeRO optimizer implementations (stages 1, 2, and 3)."""
 
+    # Set by __init__ of the subclasses that support torch_autocast with fp16.
+    torch_autocast_gradscaler = None
+
     def __init__(self):
         self._backward_hook_state = BackwardHookStateManager()
         # Whether this engine has torch_autocast enabled; kept per-engine because engines in the
@@ -526,6 +529,26 @@ class ZeROOptimizer(DeepSpeedOptimizer):
                 return self.loss_scaler.scale_loss(value)
 
         return value
+
+    def _update_torch_autocast_scale(self, has_overflow):
+        """Update the GradScaler of torch.autocast (fp16) once per step, by the rule of GradScaler.update().
+
+        ZeRO unscales the gradients and finds inf/NaN itself, over all ranks and param groups. GradScaler.step() and
+        update() know only the param group and the partition they are called for.
+        """
+        scaler = self.torch_autocast_gradscaler
+        if scaler is None or not scaler.is_enabled() or self.custom_loss_scaler:
+            return
+        state = scaler.state_dict()
+        if has_overflow:
+            state["scale"] *= state["backoff_factor"]
+            state["_growth_tracker"] = 0
+        else:
+            state["_growth_tracker"] += 1
+            if state["_growth_tracker"] >= state["growth_interval"]:
+                state["scale"] *= state["growth_factor"]
+                state["_growth_tracker"] = 0
+        scaler.load_state_dict(state)
 
     def backward_prologue(self):
         pass

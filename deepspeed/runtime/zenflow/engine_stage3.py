@@ -652,4 +652,5 @@ def step(optimizer_z3, closure=None):
     if optimizer_z3.micro_step >= optimizer_z3.full_warm_up_rounds:
         optimizer_z3.zenflow_cpu_optimizer_overlap_step(optimizer_z3.get_overlap_step_state(), scaled_global_grad_norm)
 
+    optimizer_z3._update_torch_autocast_scale(has_overflow=False)
     return
