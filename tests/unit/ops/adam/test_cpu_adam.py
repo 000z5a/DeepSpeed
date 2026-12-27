@@ -6,6 +6,7 @@
 import copy
 import math
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Thread
@@ -116,6 +117,30 @@ def test_cpu_adam_strict_state_updates(model_size, adamw_mode, weight_decay, bia
         torch.testing.assert_close(cpu_param, ref_param, rtol=3e-5, atol=2e-6)
         torch.testing.assert_close(state['exp_avg'], ref_exp_avg, rtol=3e-5, atol=2e-6)
         torch.testing.assert_close(state['exp_avg_sq'], ref_exp_avg_sq, rtol=3e-5, atol=2e-6)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="covers the Apple Silicon build of the op")
+@pytest.mark.skipif(not torch.backends.openmp.is_available(), reason="requires a PyTorch built with OpenMP")
+@pytest.mark.skipif(not os.path.exists("/opt/homebrew/opt/libomp/lib/libomp.dylib"), reason="requires Homebrew libomp")
+def test_cpu_adam_shares_openmp_runtime_with_torch():
+    # A second OpenMP runtime aborts the whole process, so step in a child process. The kernel must also stay
+    # threaded: with two OpenMP threads, its first parallel region starts exactly one new thread.
+    script = """
+import psutil
+import torch
+from deepspeed.ops.adam import DeepSpeedCPUAdam
+
+param = torch.nn.Parameter(torch.ones(1024))
+param.grad = torch.ones(1024)
+optimizer = DeepSpeedCPUAdam([param], lr=1e-2)
+threads_before = psutil.Process().num_threads()
+optimizer.step()
+threads_after = psutil.Process().num_threads()
+assert threads_after == threads_before + 1, f"{threads_before} threads before the step, {threads_after} after"
+"""
+    env = dict(os.environ, OMP_NUM_THREADS="2", PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize('fused', [False, True])
