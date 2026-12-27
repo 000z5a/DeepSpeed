@@ -15,7 +15,10 @@ import deepspeed
 import deepspeed.comm as dist
 from deepspeed.accelerator import get_accelerator
 from deepspeed.checkpoint.constants import UNIVERSAL_CHECKPOINT_INFO
+from deepspeed.ops.op_builder import FusedAdamBuilder
 from deepspeed.runtime.engine import DeepSpeedEngine
+from deepspeed.runtime.fp16.fused_optimizer import FP16_Optimizer
+from deepspeed.runtime.fp16.unfused_optimizer import FP16_UnfusedOptimizer
 from deepspeed.runtime.zero.utils import ZeRORuntimeException
 from deepspeed.utils import safe_get_full_optimizer_state, safe_set_full_optimizer_state
 from unit.common import DistributedTest, get_master_port
@@ -413,3 +416,47 @@ class TestFp32MasterOnlyLoad(DistributedTest):
                                    load_module_only=False,
                                    load_optimizer_states=False,
                                    load_lr_scheduler_states=False)
+
+
+# torch.optim.Adam gets the unfused fp16 wrapper, and FusedAdam gets the fused one.
+@pytest.mark.parametrize("torch_adam", [True, False], ids=["unfused", "fused"])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+class TestStage0LoadWithoutOptimizerState(DistributedTest):
+    world_size = 1
+
+    def test_step_starts_from_loaded_weights(self, tmpdir, dtype, torch_adam):
+        if not torch_adam and not deepspeed.ops.__compatible_ops__[FusedAdamBuilder.NAME]:
+            pytest.skip("FusedAdam is not compatible")
+        accelerator = get_accelerator()
+        supported = accelerator.is_bf16_supported() if dtype == "bf16" else accelerator.is_fp16_supported()
+        if not supported:
+            pytest.skip(f"{dtype} is not supported")
+
+        def init_engine(lr):
+            config = _config()
+            config["zero_optimization"]["stage"] = 0
+            config["optimizer"]["params"].update(lr=lr, torch_adam=torch_adam)
+            del config["bf16"]
+            config[dtype] = {"enabled": True}
+            model = _OneParam()
+            engine, _, _, _ = deepspeed.initialize(config=config, model=model, model_parameters=model.parameters())
+            assert type(engine.optimizer) is (FP16_UnfusedOptimizer if torch_adam else FP16_Optimizer)
+            return engine
+
+        def train_step(engine):
+            x = torch.ones(1, 4, device=engine.device, dtype=engine.module.weight.dtype)
+            engine.backward(engine(x))
+            engine.step()
+
+        engine = init_engine(lr=0.1)
+        train_step(engine)
+        saved = engine.module.weight.detach().clone()
+        engine.save_checkpoint(str(tmpdir), tag=TAG)
+
+        # With lr=0 a step must leave the weights as they were loaded.
+        loaded = init_engine(lr=0.0)
+        assert not torch.equal(loaded.module.weight, saved)
+        loaded.load_checkpoint(str(tmpdir), tag=TAG, load_optimizer_states=False, load_lr_scheduler_states=False)
+        train_step(loaded)
+        assert loaded.global_steps == 2 and loaded.skipped_steps == 0
+        assert torch.equal(loaded.module.weight, saved)

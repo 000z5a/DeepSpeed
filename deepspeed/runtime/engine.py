@@ -5479,6 +5479,9 @@ class DeepSpeedEngine(Module):
                                                    load_optimizer_states=load_optimizer_states)
                 else:
                     self.optimizer.load_state_dict(optim_checkpoint['optimizer'])
+            elif not has_zero_optimizer_state and hasattr(self.optimizer, 'refresh_fp32_params'):
+                # step() overwrites the module weights with the fp32 masters, so the masters must hold the loaded weights
+                self.optimizer.refresh_fp32_params()
 
             if load_lr_scheduler_states and self.lr_scheduler is not None:
                 self.lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
