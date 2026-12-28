@@ -1643,7 +1643,9 @@ class DeepSpeedEngine(Module):
     def set_train_batch_size(self, train_batch_size):
         """Adjust the global batch size by increasing or decreasing the number of
         micro-batches (i.e., gradient accumulation steps). The size of each micro-batch
-        (i.e., ``train_micro_batch_size_per_gpu``) is not changed.
+        (i.e., ``train_micro_batch_size_per_gpu``) is not changed. The next gradient
+        accumulation window has the new number of micro-batches. In the middle of a window,
+        the micro-batches already accumulated count toward the new number.
         Args:
             train_batch_size (int): The new global batch size for training.
         Raises:
@@ -1653,9 +1655,17 @@ class DeepSpeedEngine(Module):
         if train_batch_size % (self.train_micro_batch_size_per_gpu() * self.dp_world_size) != 0:
             raise ValueError('Train batch size must be divisible by micro-batch data parallelism')
         new_gas = train_batch_size // (self.train_micro_batch_size_per_gpu() * self.dp_world_size)
+        old_gas = self.gradient_accumulation_steps()
         # overwrite config
         self._config.train_batch_size = train_batch_size
         self._config.gradient_accumulation_steps = new_gas
+        if new_gas != old_gas and not self.zenflow:
+            # The accumulation boundary is micro_steps modulo the accumulation steps. Advance micro_steps so that
+            # the window in progress keeps its micro-batches and the next one starts on a multiple of the new
+            # count. A window that already holds the new count or more closes at the next micro-batch.
+            completed = self.micro_steps % old_gas
+            window_start = -(-(self.micro_steps - completed) // new_gas) * new_gas
+            self.micro_steps = window_start + min(completed, new_gas - 1)
 
     def set_train_micro_batch_size(self, micro_batch_size):
         """Adjust the micro batch size(i.e., the micro batch size in every data parallel group),
