@@ -20,6 +20,13 @@ from deepspeed.runtime.data_pipeline.data_sampling.indexed_dataset import MMapIn
 from deepspeed.runtime.data_pipeline.data_sampling.utils import split_dataset, split_index, create_mmap_dataset_builder, close_mmap_dataset_builder, find_fit_int_dtype
 
 
+def raise_if_map_worker_failed(processes, thread_ids, worker_id):
+    """The results of a failed process are missing: the reduce would use whatever is there instead, or fail on it."""
+    failed = {thread_id: proc.exitcode for thread_id, proc in zip(thread_ids, processes) if proc.exitcode != 0}
+    if failed:
+        raise RuntimeError(f"Map threads of worker {worker_id} failed, exit codes by thread: {failed}")
+
+
 class DataAnalyzer(object):
 
     def __init__(self,
@@ -213,6 +220,7 @@ class DataAnalyzer(object):
 
             for proc in p:
                 proc.join()
+            raise_if_map_worker_failed(p, threads_to_run, self.worker_id)
         else:
             assert self.num_threads == 1
             self.run_map_helper(0)
@@ -585,6 +593,7 @@ class DistributedDataAnalyzer(object):
                     thread.start()
                 for thread in threads:
                     thread.join()
+                raise_if_map_worker_failed(threads, range(self.num_threads), self.worker_id)
 
                 # gather results from shared queues into metric_results
                 metric_results = [None for _ in self.metric_names]

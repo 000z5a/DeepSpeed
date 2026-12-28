@@ -10,7 +10,7 @@ import deepspeed
 from deepspeed.accelerator import get_accelerator
 import pytest
 from deepspeed.runtime.data_pipeline.data_sampling import data_sampler
-from deepspeed.runtime.data_pipeline.data_sampling.data_analyzer import DataAnalyzer
+from deepspeed.runtime.data_pipeline.data_sampling.data_analyzer import DataAnalyzer, DistributedDataAnalyzer
 from deepspeed.runtime.data_pipeline.data_sampling.indexed_dataset import MMapIndexedDataset
 from unit.common import DistributedTest
 from unit.simple_model import SimpleModel, random_dataset
@@ -390,3 +390,50 @@ def test_data_sampler_loads_checkpoints_from_before_the_rng_fix(tmp_path, monkey
         assert resumed.np_rng.random() == expected_sampler_draw
     finally:
         np.random.set_bit_generator(original_bit_generator)
+
+
+class UnreadableSampleDataset(torch.utils.data.Dataset):
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, idx):
+        if idx == 6:
+            raise OSError("cannot read sample 6")
+        return torch.tensor([idx + 1])
+
+
+def _first_token(batch):
+    return batch[:, 0]
+
+
+@pytest.mark.parametrize("num_threads", [1, 2])
+def test_data_analyzer_unreadable_sample_raises(tmp_path, num_threads):
+    analyzer = DataAnalyzer(dataset=UnreadableSampleDataset(),
+                            num_threads=num_threads,
+                            batch_size=2,
+                            metric_names=["first_token"],
+                            metric_functions=[_first_token],
+                            metric_types=["single_value_per_sample"],
+                            metric_dtypes=[torch.int64],
+                            save_path=str(tmp_path))
+    with pytest.raises((OSError, RuntimeError), match="cannot read sample 6|exit codes by thread: {1: 1}"):
+        analyzer.run_map()
+
+
+class TestDistributedDataAnalyzerFailure(DistributedTest):
+    world_size = 1
+    non_daemonic_procs = True  # the analyzer starts processes
+
+    @pytest.mark.parametrize("num_threads", [1, 2])
+    def test_unreadable_sample_raises(self, tmpdir, num_threads):
+        analyzer = DistributedDataAnalyzer(dataset=UnreadableSampleDataset(),
+                                           num_threads=num_threads,
+                                           batch_size=2,
+                                           metric_names=["first_token"],
+                                           metric_functions=[_first_token],
+                                           metric_types=["single_value_per_sample"],
+                                           save_path=str(tmpdir),
+                                           device=get_accelerator().current_device_name())
+        with pytest.raises((OSError, RuntimeError), match="cannot read sample 6|exit codes by thread: {1: 1}"):
+            analyzer.run_map_reduce()
