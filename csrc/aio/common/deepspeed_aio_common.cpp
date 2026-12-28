@@ -131,12 +131,9 @@ static int64_t _do_io_complete(const int64_t min_completes,
     // A signal handler, e.g. for SIGCHLD of a data loader worker, can interrupt the wait on any
     // thread.
     do {
-        n_completes = io_pgetevents(aio_ctxt->_io_ctxt,
-                                    min_completes,
-                                    max_completes,
-                                    aio_ctxt->_io_events.data(),
-                                    nullptr,
-                                    nullptr);
+        // Not io_pgetevents: it adds only a signal mask, and gVisor and Linux before 4.18 lack it.
+        n_completes = io_getevents(
+            aio_ctxt->_io_ctxt, min_completes, max_completes, aio_ctxt->_io_events.data(), nullptr);
     } while (n_completes == -EINTR);
     reap_times.push_back(std::chrono::high_resolution_clock::now() - start_time);
     assert(n_completes >= min_completes);
