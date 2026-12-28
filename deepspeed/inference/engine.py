@@ -26,7 +26,7 @@ from ..module_inject import LinearAllreduce, LinearLayer, Normalize, ReplaceWith
 from deepspeed.accelerator import get_accelerator
 from ..module_inject.policy import TransformerPolicy
 from deepspeed.module_inject.tp_shard import AutoTPMeta
-from ..module_inject.auto_tp import AutoTP
+from ..module_inject.auto_tp import AutoTP, resolve_ties_to_sharded_params
 
 from ..module_inject.replace_policy import generic_policies
 from ..module_inject.auto_tp_model_utils import (build_bloom_alibi_tensor, build_mpt_atten_bias_tensor,
@@ -177,6 +177,7 @@ class InferenceEngine(Module):
             self.module.to(device)
 
         if config.tensor_parallel.tp_size > 1:
+            resolve_ties_to_sharded_params(self.module, training_mode=False)
             _rng_state = get_accelerator().get_rng_state().to(get_accelerator().current_device_name())
             dist.broadcast(_rng_state, 0)
             get_accelerator().set_rng_state(_rng_state.cpu())

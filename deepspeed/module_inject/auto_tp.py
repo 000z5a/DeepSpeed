@@ -4,9 +4,11 @@
 # DeepSpeed Team
 
 # Automatic Tensor Parallelism
+import copy
 import dataclasses
 import logging
 import re
+from functools import partial
 
 from torch import nn
 from .replace_policy import replace_policies
@@ -243,6 +245,100 @@ def _weight_ndim(weight):
     if ds_shape is not None:
         return len(ds_shape)
     return getattr(weight, "dim", lambda: 0)()
+
+
+def _sharded_param_owners(module):
+    """Map each parameter name of ``module`` that a tensor-parallel layer has sharded to that layer."""
+    owners = {}
+    for param_name, param in module.named_parameters(recurse=False):
+        # config_tp_params leaves the owning layer's bound method on every parameter it shards.
+        owner = getattr(getattr(param, "_tp_partition", None), "__self__", None)
+        if isinstance(owner, TensorParallel_Layer) and owner.is_tp_parallel:
+            owners[param_name] = owner
+    return owners
+
+
+@torch.no_grad()
+def _full_copy_of_sharded_param(param, owner):
+    """Return a new parameter with the full value of ``param``, leaving the shard of ``owner`` in place."""
+    owner_params = [owner.weight, getattr(owner, "bias", None)]
+    shards = [None if p is None else p.data for p in owner_params]
+    owner.gather_params(owner_params)
+    full_param = nn.Parameter(param.data.clone(), requires_grad=param.requires_grad)
+    for owner_param, shard in zip(owner_params, shards):
+        if owner_param is not None:
+            owner_param.data = shard
+    return full_param
+
+
+def _linear_layers_sharding(model, param):
+    """Return the names of the tensor-parallel linear layers of ``model`` whose shard is ``param``."""
+    names = []
+    for name, layer in model.named_modules():
+        if not isinstance(layer, TensorParallel_Layer) or not layer.is_tp_parallel:
+            continue
+        # An embedding shares the shard of its output head by design.
+        if isinstance(layer, (VocabParallelEmbedding, HiddenParallelEmbedding)):
+            continue
+        # Row parallelism does not cut the bias.
+        is_row = isinstance(layer, (LinearAllreduce, SubParamLinearAllreduce))
+        if layer.weight is param or (layer.bias is param and not is_row):
+            names.append(name)
+    return names
+
+
+def _raise_when_called(message, module, args):
+    raise NotImplementedError(message)
+
+
+def _refuse_calls(module, message):
+    """Warn now and raise when ``module`` is called; a model that never calls it still trains correctly."""
+    log_dist(f"{message} Calling it will raise an error.", ranks=[0], level=logging.WARNING)
+    module.register_forward_pre_hook(partial(_raise_when_called, message), prepend=True)
+
+
+def resolve_ties_to_sharded_params(model, training_mode):
+    """Handle modules AutoTP left unsharded whose parameter is tied to a layer it sharded.
+
+    The shard was cut in place, so such a module sees only a fraction of the parameter. For inference a
+    linear layer gets its own full copy. In training one parameter cannot be both a shard and the full
+    weight, and separate parameters would be trained apart, so a linear layer raises when it is called.
+    Any other module only gets a warning, since it may never compute with the parameter: BERT's prediction
+    head just registers the bias of its decoder a second time. If two sharded layers share that parameter,
+    this raises instead, for training and inference.
+
+    Call this once every layer of ``model`` has been replaced; before that, a tied layer may still be about
+    to be sharded.
+    """
+    for name, module in model.named_modules():
+        if isinstance(module, TensorParallel_Layer):
+            continue
+        owners = _sharded_param_owners(module)
+        if not owners:
+            continue
+        is_linear = isinstance(module, nn.Linear)
+        if is_linear and not training_mode:
+            for param_name, owner in owners.items():
+                module._parameters[param_name] = _full_copy_of_sharded_param(module._parameters[param_name], owner)
+            continue
+
+        name = name or type(module).__name__
+        if not is_linear:
+            for param_name in owners:
+                layers = _linear_layers_sharding(model, module._parameters[param_name])
+                if len(layers) > 1:
+                    raise NotImplementedError(
+                        f"AutoTP cannot keep {name}.{param_name} tied: it is the parameter shared by the partitioned "
+                        f"layers {' and '.join(layers)}, so {name} sees only this rank's shard. Untie the layers, or "
+                        f"do not register their parameter in {name}.")
+
+        ties = ", ".join(f"{name}.{param_name} is the parameter of {owner.name}"
+                         for param_name, owner in owners.items())
+        message = f"AutoTP: {name} is not partitioned, but {ties}, which is, so it sees only this rank's shard."
+        if is_linear:
+            _refuse_calls(module, f"{message} Partition tied layers the same way, or untie them.")
+        else:
+            log_dist(f"{message} Its results are wrong if it computes with it.", ranks=[0], level=logging.WARNING)
 
 
 class AutoTP():
@@ -494,6 +590,10 @@ class AutoTP():
         if getattr(child, "_is_autoep_layer", False):
             return child
 
+        sharded_owners = self._find_sharded_owners(child, name)
+        if sharded_owners:
+            return self._replace_tied_linear(child, name, conv_linear_layer, sharded_owners)
+
         if self._is_vocab_parallel_lm_head(child, name):
             return self._create_vocab_parallel_layer(child, name)
 
@@ -553,6 +653,47 @@ class AutoTP():
 
             return LinearLayer(child, self.mp_group, name=name, tp_meta=self.tp_meta)
 
+    def _find_sharded_owners(self, child, name):
+        owners = _sharded_param_owners(child)
+        if self._is_lm_head_name(name):
+            # The ties of an output head to an embedding have their own handling.
+            embeddings = (VocabParallelEmbedding, HiddenParallelEmbedding)
+            owners = {param_name: owner for param_name, owner in owners.items() if not isinstance(owner, embeddings)}
+        return owners
+
+    def _replace_tied_linear(self, child, name, conv_linear_layer, sharded_owners):
+        """Replace a linear whose parameters are tied to those of an already replaced linear.
+
+        A tensor-parallel layer shards its parameters in place, so ``child`` sees the first layer's
+        shard and slicing it again would corrupt both layers. The new layer is built from the full
+        values instead, and is then tied to the existing shard.
+        """
+        full_child = copy.copy(child)
+        full_child._parameters = dict(child._parameters)
+        for param_name, owner in sharded_owners.items():
+            full_child._parameters[param_name] = _full_copy_of_sharded_param(child._parameters[param_name], owner)
+
+        new_layer = self._replace(full_child, name, conv_linear_layer)
+        if new_layer is full_child:
+            # Not sharded: resolve_ties_to_sharded_params handles it once every layer is replaced.
+            return child
+        for param_name in sharded_owners:
+            source = child._parameters[param_name]
+            replacement = new_layer._parameters[param_name]
+            if getattr(replacement, DS_AUTOTP_UC_META, None) == getattr(source, DS_AUTOTP_UC_META, None):
+                new_layer._parameters[param_name] = source
+            elif self.training_mode:
+                message = (f"AutoTP cannot keep {name}.{param_name} tied: it shares its parameter with "
+                           f"{sharded_owners[param_name].name}, which is not partitioned the same way. "
+                           "Partition tied layers the same way, or untie them.")
+                if param_name == "weight":
+                    raise NotImplementedError(message)
+                # With only the bias shared, the other layer is intact and trains if this one is never called.
+                new_layer._parameters[param_name] = source
+                _refuse_calls(new_layer, message)
+            # Inference needs no tie, so a layer partitioned differently keeps its own shard.
+        return new_layer
+
     def _replace_with_config(self, child, name):
         """
         Replace layer using the new configurable AutoTP API.
@@ -565,6 +706,10 @@ class AutoTP():
             # Already sharded, over a group the engine checks against its own. A layer without one, such as
             # LinearLayer.from_weights, holds the full weight and follows the rules.
             return child
+
+        sharded_owners = self._find_sharded_owners(child, name)
+        if sharded_owners:
+            return self._replace_tied_linear(child, name, self.conv_linear_layer, sharded_owners)
 
         if self._is_vocab_parallel_lm_head(child, name):
             self._warn_overridden_lm_head_spec(name)

@@ -3,11 +3,13 @@
 
 # DeepSpeed Team
 
+import logging
 import pytest
 import torch
 import deepspeed.comm as dist
 import deepspeed
 from copy import deepcopy
+from unittest.mock import patch
 from torch import nn
 
 from unit.common import DistributedTest, preferred_dtype
@@ -1124,3 +1126,292 @@ class TestAutoTPFusedWeights(DistributedTest):
 
 # Multi-model (teacher + student in one process) and multimodal-config regressions live in
 # tests/unit/v1/autotp/test_autotp_multiple_models.py so they run on the GPU workflow too.
+
+
+class TestAutoTPTiedLinears(DistributedTest):
+    world_size = 2
+    reuse_dist_env = False
+
+    @staticmethod
+    def _tied_model():
+        torch.manual_seed(1234)
+        model = DeepModel(hidden_dim=16, nlayers=2)
+        first, second = (layer.self_attn for layer in model.layers)
+        for proj in ("q_proj", "o_proj"):
+            getattr(second, proj).weight = getattr(first, proj).weight
+            getattr(second, proj).bias = getattr(first, proj).bias
+        return model
+
+    @staticmethod
+    def _config(second_q_proj="column"):
+        return {
+            "use_default_specs":
+            False,
+            "layer_specs": [{
+                "patterns": [r".*layers\.1\.self_attn\.q_proj\.weight$"],
+                "partition_type": second_q_proj,
+            }, {
+                "patterns": [r".*q_proj\.weight$"],
+                "partition_type": "column",
+            }, {
+                "patterns": [r".*o_proj\.weight$"],
+                "partition_type": "row",
+            }],
+        }
+
+    @staticmethod
+    def _initialize(model, partition_config):
+        config = {
+            "train_micro_batch_size_per_gpu": 1,
+            "tensor_parallel": {
+                "autotp_size": 2,
+                "partition_config": partition_config,
+            },
+        }
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        return deepspeed.initialize(model=model, optimizer=optimizer, config=config)[0]
+
+    def test_tied_linears_are_sharded_once(self):
+        skip_on_device()
+        reference = self._tied_model()
+        model = self._initialize(deepcopy(reference), self._config()).module
+        reference = reference.to(get_accelerator().current_device_name())
+
+        first, second = (layer.self_attn for layer in model.layers)
+        assert first.q_proj.weight.shape == (8, 16)
+        assert first.q_proj.bias.shape == (8, )
+        assert first.o_proj.weight.shape == (16, 8)
+        for proj in ("q_proj", "o_proj"):
+            assert getattr(second, proj).weight is getattr(first, proj).weight
+            assert getattr(second, proj).bias is getattr(first, proj).bias
+
+        inputs = torch.randn(2, 16, device=get_accelerator().current_device_name())
+        dist.broadcast(inputs, src=0)
+        expected, actual = reference(inputs), model(inputs)
+        torch.testing.assert_close(actual, expected)
+
+        # The tied shard accumulates the gradient of both uses.
+        expected.sum().backward()
+        actual.sum().backward()
+        rank = dist.get_rank(group=groups.get_tensor_model_parallel_group())
+        expected_first = reference.layers[0].self_attn
+        torch.testing.assert_close(first.q_proj.weight.grad, expected_first.q_proj.weight.grad.chunk(2, dim=0)[rank])
+        torch.testing.assert_close(first.o_proj.weight.grad, expected_first.o_proj.weight.grad.chunk(2, dim=1)[rank])
+
+    def test_tied_linears_with_different_partitions_raise(self):
+        skip_on_device()
+        with pytest.raises(NotImplementedError, match="not partitioned the same way"):
+            self._initialize(self._tied_model(), self._config("row"))
+
+    @pytest.mark.parametrize("unmatched_layer", [0, 1])
+    def test_calling_an_unsharded_linear_tied_to_a_shard_raises_in_training(self, unmatched_layer):
+        skip_on_device()
+        config = {
+            "use_default_specs":
+            False,
+            "layer_specs": [{
+                "patterns": [rf".*layers\.{1 - unmatched_layer}\.self_attn\.q_proj\.weight$"],
+                "partition_type": "column",
+            }, {
+                "patterns": [rf".*layers\.{1 - unmatched_layer}\.self_attn\.o_proj\.weight$"],
+                "partition_type": "row",
+            }],
+        }
+        engine = self._initialize(self._tied_model(), config)
+        before = [param.detach().clone() for param in engine.module.parameters()]
+        inputs = torch.randn(2, 16, device=get_accelerator().current_device_name())
+        # Every rank has to raise: one that did not would wait for the others in the next collective.
+        with pytest.raises(NotImplementedError, match="Partition tied layers the same way"):
+            engine(inputs)
+        assert all(torch.equal(old, new) for old, new in zip(before, engine.module.parameters()))
+
+    @pytest.mark.parametrize("held_by", ["parent", "linear", "row linear"])
+    def test_holding_a_shard_without_using_it_trains_with_a_warning(self, held_by):
+        skip_on_device()
+
+        class Head(torch.nn.Module):
+            """Holds its decoder's bias a second time, like BERT's prediction head, or in a layer it never calls."""
+
+            def __init__(self):
+                super().__init__()
+                self.decoder = torch.nn.Linear(16, 16)
+                if held_by == "parent":
+                    self.bias = self.decoder.bias
+                    return
+                self.spare = torch.nn.Linear(16, 16)
+                self.spare.bias = self.decoder.bias
+                if held_by == "linear":
+                    self.spare.weight = self.decoder.weight
+
+            def forward(self, x):
+                return self.decoder(x)
+
+        torch.manual_seed(1234)
+        reference = torch.nn.Sequential(torch.nn.Linear(16, 16), Head())
+        partition_config = {
+            "use_default_specs": False,
+            "layer_specs": [{
+                "patterns": [r".*decoder\.weight$"],
+                "partition_type": "column",
+                "gather_output": True,
+            }],
+        }
+        if held_by == "row linear":
+            partition_config["layer_specs"].append({"patterns": [r".*spare\.weight$"], "partition_type": "row"})
+        with patch("deepspeed.module_inject.auto_tp.log_dist") as log:
+            engine = self._initialize(deepcopy(reference), partition_config)
+        warnings = [call.args[0] for call in log.call_args_list if call.kwargs.get("level") == logging.WARNING]
+        assert len(warnings) == 1
+        holder = "1" if held_by == "parent" else "1.spare"
+        assert f"{holder}.bias" in warnings[0] and "1.decoder" in warnings[0]
+
+        reference = reference.to(get_accelerator().current_device_name())
+        head = engine.module[1]
+        assert engine.module.get_submodule(holder).bias is head.decoder.bias
+        assert head.decoder.bias.shape == (8, )
+
+        inputs = torch.randn(2, 16, device=get_accelerator().current_device_name())
+        dist.broadcast(inputs, src=0)
+        optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        for _ in range(2):
+            expected, actual = reference(inputs), engine(inputs)
+            torch.testing.assert_close(actual, expected)
+            expected.square().mean().backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            engine.backward(actual.square().mean())
+            engine.step()
+        if held_by != "parent":
+            with pytest.raises(NotImplementedError, match="Partition tied layers the same way"):
+                head.spare(inputs)
+
+    @pytest.mark.parametrize("unmatched_first", [True, False])
+    def test_tie_to_an_unsharded_linear_in_inference(self, unmatched_first):
+        skip_on_device()
+        torch.manual_seed(1234)
+        block, outside = DeepBlock(16), torch.nn.Linear(16, 16)
+        outside.weight = block.self_attn.q_proj.weight
+        outside.bias = block.self_attn.q_proj.bias
+        model = torch.nn.Sequential(*((outside, block) if unmatched_first else (block, outside)))
+        device = get_accelerator().current_device_name()
+        inputs = torch.randn(2, 16, device=device)
+        dist.broadcast(inputs, src=0)
+        with torch.no_grad():
+            expected = deepcopy(model).to(device)(inputs)
+            engine = deepspeed.init_inference(model,
+                                              tensor_parallel={"tp_size": 2},
+                                              dtype=torch.float32,
+                                              injection_policy={DeepBlock: ("self_attn.o_proj", )})
+            assert block.self_attn.q_proj.weight.shape == (8, 16)
+            torch.testing.assert_close(engine(inputs), expected)
+
+    class _TwoHeads(torch.nn.Module):
+        """Two heads that share a parameter of one of their layers, and each register it themselves as well."""
+
+        class Head(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.up, self.down = torch.nn.Linear(16, 16), torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                return self.down(torch.tanh(self.up(x)))
+
+        def __init__(self, layer, param, use_second=True):
+            super().__init__()
+            self.first, self.second, self.use_second = self.Head(), self.Head(), use_second
+            shared = getattr(getattr(self.first, layer), param)
+            setattr(getattr(self.second, layer), param, shared)
+            self.first.alias = self.second.alias = shared
+
+        def forward(self, x):
+            return self.first(x) + self.second(x) if self.use_second else self.first(x)
+
+    @staticmethod
+    def _heads_config(second_up="column"):
+        return {
+            "use_default_specs":
+            False,
+            "layer_specs": [{
+                "patterns": [r".*second\.up\.weight$"],
+                "partition_type": second_up,
+            }, {
+                "patterns": [r".*up\.weight$"],
+                "partition_type": "column",
+            }, {
+                "patterns": [r".*down\.weight$"],
+                "partition_type": "row",
+            }],
+        }
+
+    @pytest.mark.parametrize("param", ["weight", "bias"])
+    @pytest.mark.parametrize("training", [True, False])
+    def test_registering_the_shard_of_two_layers_raises(self, training, param):
+        skip_on_device()
+        model = self._TwoHeads("up", param)
+        with pytest.raises(NotImplementedError, match=r"layers first\.up and second\.up"):
+            if training:
+                self._initialize(model, self._heads_config())
+            else:
+                deepspeed.init_inference(model,
+                                         tensor_parallel={"tp_size": 2},
+                                         dtype=torch.float32,
+                                         injection_policy={self._TwoHeads.Head: ("down", )})
+
+    @pytest.mark.parametrize("registered", [False, True])
+    def test_output_heads_sharing_a_weight(self, registered):
+        """The rules above also hold for layers that AutoTP recognizes as output heads by their name."""
+        skip_on_device()
+
+        class Model(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.a, self.b = (torch.nn.ModuleDict({"lm_head": torch.nn.Linear(16, 16)}) for _ in range(2))
+                self.b["lm_head"].weight = self.a["lm_head"].weight
+                if registered:
+                    self.alias = self.a["lm_head"].weight
+
+            def forward(self, x):
+                return self.a["lm_head"](x) + self.b["lm_head"](torch.tanh(x))
+
+        partition_config = {
+            "use_default_specs": False,
+            "layer_specs": [{
+                "patterns": [r".*lm_head\.weight$"],
+                "partition_type": "column",
+                "gather_output": True,
+            }],
+        }
+        torch.manual_seed(1234)
+        reference = Model()
+        if registered:
+            with pytest.raises(NotImplementedError, match=r"layers a\.lm_head and b\.lm_head"):
+                self._initialize(reference, partition_config)
+            return
+        engine = self._initialize(deepcopy(reference), partition_config)
+        device = get_accelerator().current_device_name()
+        inputs = torch.randn(2, 16, device=device)
+        dist.broadcast(inputs, src=0)
+        torch.testing.assert_close(engine(inputs), reference.to(device)(inputs))
+
+    @pytest.mark.parametrize("layer", ["down", "up"])
+    def test_registering_a_shared_bias_that_is_not_cut_twice_trains(self, layer):
+        """Row parallelism keeps the bias whole: both layers are partitioned by row, or the second one, never called."""
+        skip_on_device()
+        torch.manual_seed(1234)
+        reference = self._TwoHeads(layer, "bias", use_second=layer == "down")
+        engine = self._initialize(deepcopy(reference), self._heads_config("column" if layer == "down" else "row"))
+        device = get_accelerator().current_device_name()
+        reference = reference.to(device)
+        inputs = torch.randn(2, 16, device=device)
+        dist.broadcast(inputs, src=0)
+        optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        for _ in range(2):
+            expected, actual = reference(inputs), engine(inputs)
+            torch.testing.assert_close(actual, expected)
+            expected.square().mean().backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            engine.backward(actual.square().mean())
+            engine.step()

@@ -1307,7 +1307,7 @@ class DeepSpeedEngine(Module):
         # The layers must shard over the engine's TP group: the engine broadcasts and reduces over its DP group.
         tp_config.tensor_parallel.tp_group = self.mpu.get_tensor_model_parallel_group()
 
-        from deepspeed.module_inject.auto_tp import AutoTP
+        from deepspeed.module_inject.auto_tp import AutoTP, resolve_ties_to_sharded_params
 
         # Tensor parallel priority: custom config > HF tp_plan > AutoTP
         partition_config = None
@@ -1345,6 +1345,7 @@ class DeepSpeedEngine(Module):
                 sharded = autotp._replace_untied_input_embedding()
                 if sharded is not None:
                     log_dist(f"AutoTP: vocab_parallel_embedding shards '{sharded}' along the vocabulary", ranks=[0])
+            resolve_ties_to_sharded_params(model, training_mode=True)
             if autotp is not None:
                 self._autotp_frozen_replicated_params = autotp.register_replicated_grad_hooks(model)
 
